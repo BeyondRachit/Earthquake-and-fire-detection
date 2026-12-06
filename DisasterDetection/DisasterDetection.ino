@@ -1,12 +1,21 @@
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+
 #include <Arduino.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <math.h>
+#include <string.h>
+#include "VibrationDetector.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/queue.h>
+
+#ifdef BLYNK_AUTH_TOKEN
+#include "BlynkMonitoring.h"
+#endif
 
 // ================= LCD =================
 
@@ -45,15 +54,17 @@ DallasTemperature tempSensor(&oneWire);
 // ================= THRESHOLDS =================
 
 const int MQ2_THRESHOLD = 2500;
-const int FLAME_THRESHOLD = 1500;
+const int ADC_MAX = 4095;
+const int FLAME_THRESHOLD = ADC_MAX - 1500;
 const int MQ3_THRESHOLD = 2000;
 
 const float TEMP_THRESHOLD = 40.0;
-const float VIBRATION_THRESHOLD = 0.10;
 
 // ================= TIMING =================
 
 const unsigned long READ_INTERVAL = 500;
+const unsigned long MPU_READ_INTERVAL = 10;
+const unsigned long MPU_RETRY_INTERVAL = 1000;
 const unsigned long TEMP_INTERVAL = 750;
 const unsigned long CALL_DURATION = 20000;
 const unsigned long ALERT_RESET_TIME = 5000;
@@ -63,7 +74,6 @@ const unsigned long GSM_RETRY_INTERVAL = 30000;
 
 int gasValue = 0;
 int flameValue = 0;
-int alcoholValue = 0;
 
 float temperature = -127.0;
 
@@ -76,12 +86,14 @@ bool mpuAvailable = false;
 
 bool smokeDetected = false;
 bool flameDetected = false;
-bool alcoholDetected = false;
 bool highTemperature = false;
 bool vibrationDetected = false;
 
 int fireConditions = 0;
-int vibrationCount = 0;
+int fullScaleGasSamples = 0;
+VibrationDetector vibration;
+uint8_t mpuReadFailures = 0;
+unsigned long lastMpuRead = 0;
 
 unsigned long lastRead = 0;
 unsigned long lastTempRequest = 0;
@@ -90,14 +102,14 @@ unsigned long lastTempRequest = 0;
 
 enum AlertType {
   ALERT_FIRE = 0,
-  ALERT_ALCOHOL = 1,
-  ALERT_VIBRATION = 2
+  ALERT_VIBRATION = 1,
+  ALERT_TYPE_COUNT
 };
 
-bool alertLatched[3] = {false, false, false};
-bool clearingAlert[3] = {false, false, false};
+bool alertLatched[ALERT_TYPE_COUNT] = {};
+bool clearingAlert[ALERT_TYPE_COUNT] = {};
 
-unsigned long normalSince[3] = {0, 0, 0};
+unsigned long normalSince[ALERT_TYPE_COUNT] = {};
 
 QueueHandle_t alertQueue = NULL;
 
@@ -114,46 +126,84 @@ void setLEDs(bool green, bool yellow, bool red) {
 
 void showLCD(const char* line1, const char* line2) {
 
-  lcd.setCursor(0, 0);
-  lcd.print("                ");
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-
-  lcd.setCursor(0, 1);
-  lcd.print("                ");
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
+  static char displayed[2][17] = {};
+  const char* lines[] = {line1, line2};
+  for (uint8_t row = 0; row < 2; ++row) {
+    char text[17];
+    snprintf(text, sizeof(text), "%-16.16s", lines[row]);
+    if (strcmp(displayed[row], text) != 0) {
+      lcd.setCursor(0, row);
+      lcd.print(text);
+      memcpy(displayed[row], text, sizeof(text));
+    }
+  }
 }
 
-// ================= MPU6050 READING =================
+bool writeMPURegister(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool initializeMPU6050() {
+  // DLPF setting 4 gives a 21 Hz accelerometer bandwidth. With the
+  // filter enabled, the 1 kHz base sample rate divided by 1 + 9 is 100 Hz.
+  return writeMPURegister(0x6B, 0x01) &&
+         writeMPURegister(0x1A, 0x04) &&
+         writeMPURegister(0x19, 9) &&
+         writeMPURegister(0x1C, 0x00);  // Explicitly select +/-2 g.
+}
 
 bool readMPU6050() {
-
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x3B);
-
-  if (Wire.endTransmission(false) != 0) {
+  if (Wire.endTransmission(false) != 0 ||
+      Wire.requestFrom(MPU_ADDR, 6, true) != 6) {
     return false;
   }
 
-  if (Wire.requestFrom(MPU_ADDR, 6, true) != 6) {
-    return false;
+  float* axes[] = {&ax_g, &ay_g, &az_g};
+  for (float* axis : axes) {
+    const uint16_t highByte = Wire.read();
+    const uint16_t lowByte = Wire.read();
+    const int16_t raw = static_cast<int16_t>((highByte << 8) | lowByte);
+    *axis = raw / 16384.0f;
   }
-
-  int16_t ax =
-    (int16_t)((Wire.read() << 8) | Wire.read());
-
-  int16_t ay =
-    (int16_t)((Wire.read() << 8) | Wire.read());
-
-  int16_t az =
-    (int16_t)((Wire.read() << 8) | Wire.read());
-
-  ax_g = ax / 16384.0;
-  ay_g = ay / 16384.0;
-  az_g = az / 16384.0;
-
   return true;
+}
+
+void updateVibration(unsigned long now) {
+  if (!mpuAvailable) {
+    if (now - lastMpuRead >= MPU_RETRY_INTERVAL) {
+      lastMpuRead = now;
+      mpuAvailable = initializeMPU6050();
+    }
+    return;
+  }
+
+  if (now - lastMpuRead < MPU_READ_INTERVAL) {
+    return;
+  }
+  lastMpuRead = now;
+
+  if (!readMPU6050()) {
+    if (++mpuReadFailures >= 3) {
+      mpuAvailable = false;
+      vibration = VibrationDetector{};
+      vibrationDetected = false;
+      Serial.println("[MPU] Sensor unavailable");
+    }
+    return;
+  }
+
+  mpuReadFailures = 0;
+  const bool wasCalibrated = vibration.calibrated();
+  vibration.update({ax_g, ay_g, az_g}, now);
+  vibrationDetected = vibration.alarmActive(now);
+  if (!wasCalibrated && vibration.calibrated()) {
+    Serial.printf("[MPU] Calibrated. Trigger %.3f g\n", vibration.threshold());
+  }
 }
 
 // ================= AT COMMAND =================
@@ -384,10 +434,6 @@ String getAlertMessage(uint8_t type) {
       return "EMERGENCY ALERT! Fire conditions detected. "
              "Please check the area immediately.";
 
-    case ALERT_ALCOHOL:
-      return "WARNING! Alcohol vapour detected by MQ3 sensor. "
-             "Please check the area.";
-
     case ALERT_VIBRATION:
       return "WARNING! Abnormal vibration detected. "
              "Please check the monitored area.";
@@ -401,11 +447,11 @@ String getAlertMessage(uint8_t type) {
 
 void gsmTask(void* parameter) {
 
-  bool pendingSMS[3] = {false, false, false};
-  bool pendingCall[3] = {false, false, false};
+  bool pendingSMS[ALERT_TYPE_COUNT] = {};
+  bool pendingCall[ALERT_TYPE_COUNT] = {};
 
-  unsigned long lastAttempt[3] = {0, 0, 0};
-  bool attempted[3] = {false, false, false};
+  unsigned long lastAttempt[ALERT_TYPE_COUNT] = {};
+  bool attempted[ALERT_TYPE_COUNT] = {};
 
   bool gsmReady = false;
 
@@ -423,7 +469,7 @@ void gsmTask(void* parameter) {
     while (xQueueReceive(alertQueue, &event, 0)
            == pdTRUE) {
 
-      if (event < 3) {
+      if (event < ALERT_TYPE_COUNT) {
 
         pendingSMS[event] = true;
         pendingCall[event] = true;
@@ -458,8 +504,8 @@ void gsmTask(void* parameter) {
       }
     }
 
-    // Priority: Fire, Alcohol, Vibration
-    for (uint8_t type = 0; type < 3; type++) {
+    // Priority: Fire, Vibration
+    for (uint8_t type = 0; type < ALERT_TYPE_COUNT; type++) {
 
       if (!pendingSMS[type] && !pendingCall[type]) {
         continue;
@@ -596,13 +642,7 @@ void setup() {
   tempSensor.requestTemperatures();
   lastTempRequest = millis();
 
-  // MPU6050 wake up
-  Wire.beginTransmission(MPU_ADDR);
-
-  Wire.write(0x6B);
-  Wire.write(0x00);
-
-  mpuAvailable = (Wire.endTransmission() == 0);
+  mpuAvailable = initializeMPU6050();
 
   // GSM UART
   sim800.begin(
@@ -618,12 +658,11 @@ void setup() {
 
   Serial.print("MPU6050: ");
   Serial.println(
-    mpuAvailable ? "READY" : "NOT DETECTED"
+    mpuAvailable ? "CALIBRATING - keep still" : "NOT DETECTED"
   );
 
   Serial.println("MQ2: INITIALIZED");
   Serial.println("FLAME: INITIALIZED");
-  Serial.println("MQ3: INITIALIZED");
   Serial.println("DS18B20: INITIALIZED");
   Serial.println("SIM800L: INITIALIZING");
 
@@ -666,6 +705,10 @@ void setup() {
 
   setLEDs(false, false, false);
 
+#ifdef BLYNK_AUTH_TOKEN
+  startBlynkMonitoring();
+#endif
+
   showLCD("SYSTEM READY", "Monitoring...");
 
   delay(1500);
@@ -674,6 +717,7 @@ void setup() {
 // ================= MAIN LOOP =================
 
 void loop() {
+  updateVibration(millis());
 
   // Non-blocking temperature reading
   if (millis() - lastTempRequest >= TEMP_INTERVAL) {
@@ -701,20 +745,27 @@ void loop() {
   // ================= SENSOR READINGS =================
 
   gasValue = analogRead(MQ2_PIN);
+  const int gasPercent = (gasValue * 100 + ADC_MAX / 2) / ADC_MAX;
+  constexpr int gasAlarmSamples = 2;
+  if (gasPercent < 100) {
+    fullScaleGasSamples = 0;
+  } else if (fullScaleGasSamples < gasAlarmSamples) {
+    fullScaleGasSamples++;
+  }
+  const bool gasAlarm = fullScaleGasSamples >= gasAlarmSamples;
 
-  flameValue = analogRead(FLAME_PIN);
+  flameValue = ADC_MAX - analogRead(FLAME_PIN);
+  const int alcoholValue = analogRead(MQ3_PIN);
+  const bool alcoholDetected = alcoholValue > MQ3_THRESHOLD;
 
-  alcoholValue = analogRead(MQ3_PIN);
 
-  mpuAvailable = readMPU6050();
 
   // ================= SENSOR DETECTION =================
 
   smokeDetected = (gasValue > MQ2_THRESHOLD);
 
-  flameDetected = (flameValue < FLAME_THRESHOLD);
+  flameDetected = (flameValue > FLAME_THRESHOLD);
 
-  alcoholDetected = (alcoholValue > MQ3_THRESHOLD);
 
   highTemperature =
     temperatureValid &&
@@ -732,36 +783,19 @@ void loop() {
 
   bool fireDetected = (fireConditions >= 2);
 
-  // ================= VIBRATION DETECTION =================
-
-  vibrationDetected = false;
-
-  if (mpuAvailable) {
-
-    float magnitude = sqrt(
-      ax_g * ax_g +
-      ay_g * ay_g +
-      az_g * az_g
-    );
-
-    if (fabs(magnitude - 1.0) >
-        VIBRATION_THRESHOLD) {
-
-      if (vibrationCount < 2) {
-        vibrationCount++;
-      }
-
-    } else {
-
-      vibrationCount = 0;
-    }
-
-    vibrationDetected = (vibrationCount >= 2);
-
-  } else {
-
-    vibrationCount = 0;
-  }
+#ifdef BLYNK_AUTH_TOKEN
+  queueBlynkReading({
+    gasValue,
+    gasPercent,
+    (flameValue * 100 + ADC_MAX / 2) / ADC_MAX,
+    temperature,
+    temperatureValid,
+    mpuAvailable,
+    fireConditions,
+    fireDetected,
+    vibrationDetected
+  });
+#endif
 
   // ================= SERIAL MONITOR =================
 
@@ -770,7 +804,7 @@ void loop() {
   Serial.print("MQ2: ");
   Serial.println(gasValue);
 
-  Serial.print("Flame AO: ");
+  Serial.print("Flame signal (inverted ADC): ");
   Serial.println(flameValue);
 
   Serial.print("Flame: ");
@@ -780,11 +814,6 @@ void loop() {
 
   Serial.print("MQ3 Alcohol AO: ");
   Serial.println(alcoholValue);
-
-  Serial.print("Alcohol: ");
-  Serial.println(
-    alcoholDetected ? "DETECTED" : "NORMAL"
-  );
 
   Serial.print("Temperature: ");
 
@@ -811,40 +840,30 @@ void loop() {
   Serial.print("Fire Conditions: ");
   Serial.println(fireConditions);
 
+  if (mpuAvailable && vibration.calibrated()) {
+    Serial.printf("MPU motion peak: %.3f g | trigger: %.3f g | %s\n",
+                  vibration.takePeak(), vibration.threshold(),
+                  vibration.armed() ? "ARMED" : "WAITING FOR QUIET");
+  }
+
   Serial.print("Vibration: ");
   Serial.println(
-    vibrationDetected ? "DETECTED" : "NORMAL"
+    vibrationDetected ? "DETECTED" :
+    !mpuAvailable ? "SENSOR ERROR" :
+    !vibration.calibrated() ? "CALIBRATING" : "NORMAL"
   );
 
   // ================= GSM ALERT TRIGGERS =================
 
   processAlert(ALERT_FIRE, fireDetected);
 
-  processAlert(ALERT_ALCOHOL, alcoholDetected);
 
   processAlert(ALERT_VIBRATION, vibrationDetected);
 
   // ================= LOCAL ALERT SYSTEM =================
 
-  // Priority 1: Alcohol
-
-  if (alcoholDetected) {
-
-    setLEDs(false, false, true);
-
-    tone(BUZZER, 2000);
-
-    showLCD(
-      "ALCOHOL ALERT!",
-      "Alcohol Detected"
-    );
-
-    Serial.println("ALCOHOL ALERT");
-  }
-
-  // Priority 2: Fire
-
-  else if (fireDetected) {
+  // Priority 1: Fire
+  if (fireDetected) {
 
     setLEDs(false, false, true);
 
@@ -858,7 +877,31 @@ void loop() {
     Serial.println("FIRE ALERT");
   }
 
-  // Priority 3: Vibration
+  // Priority 2: Flame detected locally
+  else if (flameDetected) {
+    setLEDs(false, false, true);
+    tone(BUZZER, 2000);
+    showLCD("FLAME ALERT!", "Check area");
+    Serial.println("LOCAL FLAME ALERT");
+  }
+
+  // Priority 3: Sustained full-scale gas reading
+  else if (gasAlarm) {
+    setLEDs(false, false, true);
+    tone(BUZZER, 2000);
+    showLCD("GAS ALERT!", "MQ2 AT 100%");
+    Serial.println("LOCAL GAS ALERT");
+  }
+
+  // Priority 4: Local alcohol warning
+  else if (alcoholDetected) {
+    setLEDs(false, false, true);
+    tone(BUZZER, 2000);
+    showLCD("ALCOHOL ALERT!", "Check area");
+    Serial.println("LOCAL ALCOHOL ALERT");
+  }
+
+  // Priority 5: Vibration
 
   else if (vibrationDetected) {
 
@@ -874,7 +917,7 @@ void loop() {
     Serial.println("MOVEMENT ALERT");
   }
 
-  // Priority 4: Single fire warning
+  // Priority 6: Single fire warning
 
   else if (fireConditions == 1) {
 
@@ -898,7 +941,9 @@ void loop() {
 
     noTone(BUZZER);
 
-    if (temperatureValid) {
+    if (mpuAvailable && !vibration.calibrated()) {
+      showLCD("MPU CALIBRATING", "Keep still");
+    } else if (temperatureValid) {
 
       char line2[17];
 
